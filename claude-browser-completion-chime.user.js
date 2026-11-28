@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.13.4
+// @version      1.14.0
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -17,7 +17,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.13.4';
+  const VERSION = '1.14.0';
 
   // ---------- Settings ----------
   const CONFIG = {
@@ -31,7 +31,7 @@
     VOLUME: 1.0,                // 1.0 = the sound file's own volume, 0.5 = half
     KEEP_AWAKE: false,          // very faint noise while Claude works, so Bluetooth audio doesn't fall asleep
     SILENCE_BEFORE_MS: 0,       // extra silence before the chime
-    SHOW_USAGE: true,           // line at the top of the chat input: "5h 8% Reset: 23:40 - W 14%"
+    SHOW_USAGE: true,           // line at the top of the chat input: "5h 8% Reset: 23:40 - W 14% - Ctx 29%"
     USAGE_REFRESH_MS: 120000,   // how often the usage is fetched (also right after each response)
     CACHE_TTL_MIN: 'auto',      // prompt cache lifetime for the Warm/Cold estimate, in minutes.
                                 // 'auto' = 60 in Claude Code (claude.ai/code), 5 elsewhere
@@ -413,6 +413,51 @@
     return { warm: true, text: 'Warm ' + (m >= 1 ? m + 'm' : '<1m'), tip: `Last activity ${hhmm(new Date(last))} – the prompt cache (≈${ttlMin} min) is probably still warm for about ${m >= 1 ? m + ' more min' : 'less than a minute'}.` };
   }
 
+  // ----- Context window (read from Claude Code's own "Context  29%" indicator) -----
+  // There's no API for it, so the value is read from the page whenever Claude.ai shows it
+  // (e.g. in the session menu) and remembered per chat, so it stays visible when the menu closes.
+  const CTX_KEY = 'claude-chime-context';
+  const CTX_ROW = /^Context\W*(\d{1,3})\s*%$/i;
+  let lastCtxScan = 0;
+  function readCtxTimes() {
+    try { return JSON.parse(localStorage.getItem(CTX_KEY)) || {}; } catch (e) { return {}; }
+  }
+  function scanContext() {
+    const now = Date.now();
+    if (now - lastCtxScan < 1000) return;
+    lastCtxScan = now;
+    let found = null;
+    try {
+      const hits = document.evaluate("//body//*[normalize-space(text())='Context']", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      for (let i = 0; i < hits.snapshotLength && found === null; i++) {
+        let el = hits.snapshotItem(i);
+        if (el.closest('#claude-chime-usage,[contenteditable],textarea')) continue;
+        // Walk up to the row that holds both the label and the number – it must contain nothing else,
+        // so a chat message that merely mentions "Context 29%" doesn't count.
+        for (let up = 0; up < 5 && el && el !== document.body; up++, el = el.parentElement) {
+          const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t.length > 30) break;
+          const m = t.match(CTX_ROW);
+          if (m) { found = Math.min(100, Number(m[1])); break; }
+        }
+      }
+    } catch (e) { log('Context scan failed:', e); return; }
+    if (found === null) return;
+    try {
+      const all = readCtxTimes();
+      const cur = all[location.pathname];
+      if (cur && cur.p === found && now - cur.t < 60000) return;
+      all[location.pathname] = { p: found, t: now };
+      for (const k of Object.keys(all)) if (now - all[k].t > 7 * 86400000) delete all[k]; // forget after a week
+      localStorage.setItem(CTX_KEY, JSON.stringify(all));
+      log('Context', found + '%');
+    } catch (e) {}
+  }
+  function contextState() {
+    const c = readCtxTimes()[location.pathname];
+    return c ? { pct: c.p, at: c.t } : null;
+  }
+
   // ----- Fetching -----
   async function getJson(url) {
     const r = await fetch(url, { credentials: 'include', headers: { accept: 'application/json' } });
@@ -478,6 +523,11 @@
       tips.push(usageError + ' – click to retry');
     } else {
       parts.push('<span class="cc-err">Usage …</span>');
+    }
+    const ctx = contextState();
+    if (ctx) {
+      parts.push(meter('Ctx', ctx.pct, ''));
+      tips.push('', `Context window: ${ctx.pct}% used (read from Claude's Context indicator at ${hhmm(new Date(ctx.at))} – it updates whenever that indicator is on screen)`);
     }
     const cache = cacheState();
     if (cache) {
@@ -609,6 +659,7 @@
   function placeUsageBar() {
     if (!CONFIG.SHOW_USAGE) return;
     try {
+      scanContext();
       ensureUsageBar();
       const box = findComposerBox();
       if (box !== usageBox) {
@@ -650,7 +701,7 @@
   // Check the usage line from the console: claudeChimeUsage()
   window.claudeChimeUsage = () => {
     refreshUsage();
-    return { version: VERSION, enabled: CONFIG.SHOW_USAGE, inputFound: !!usageBox, input: usageBox, lineIn: usageHost, usage: usageData, error: usageError, cache: cacheState() };
+    return { version: VERSION, enabled: CONFIG.SHOW_USAGE, inputFound: !!usageBox, input: usageBox, lineIn: usageHost, usage: usageData, error: usageError, context: contextState(), cache: cacheState() };
   };
 
   // Layout of the chat input, for bug reports: copy(claudeChimeLayout()) and paste it.
