@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.14.0
+// @version      1.15.0
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -17,7 +17,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.14.0';
+  const VERSION = '1.15.0';
 
   // ---------- Settings ----------
   const CONFIG = {
@@ -35,6 +35,8 @@
     USAGE_REFRESH_MS: 120000,   // how often the usage is fetched (also right after each response)
     CACHE_TTL_MIN: 'auto',      // prompt cache lifetime for the Warm/Cold estimate, in minutes.
                                 // 'auto' = 60 in Claude Code (claude.ai/code), 5 elsewhere
+    ENTER_NEWLINE: true,        // Enter = new line (like Shift+Enter), Ctrl+Enter (Cmd+Enter on Mac) = send.
+                                // Shift+Enter still makes a new line. false = Claude.ai's normal keys
     DEBUG: false,               // true = log state changes to the console
   };
 
@@ -78,6 +80,54 @@
     }
   }
   ['pointerdown', 'keydown'].forEach((t) => window.addEventListener(t, onFirstInteraction, { capture: true }));
+
+  // ---------- Enter = new line, Ctrl+Enter = send ----------
+  // The real key press is stopped before Claude.ai sees it, and a made-up one is sent in its
+  // place: Shift+Enter for Enter, plain Enter for Ctrl/Cmd+Enter. Claude.ai then does exactly
+  // what it does for those keys. If nothing handles the made-up key, the script inserts the
+  // new line itself or clicks the send button.
+  function sendKey(target, shift) {
+    const ev = new KeyboardEvent('keydown', {
+      key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+      shiftKey: shift, bubbles: true, cancelable: true, composed: true,
+    });
+    return !target.dispatchEvent(ev); // true = someone handled it (called preventDefault)
+  }
+
+  function findSendButton(field) {
+    const scopes = [field.closest('form, fieldset'), findComposerBox(), document].filter(Boolean);
+    for (const scope of scopes) {
+      const btn = [...scope.querySelectorAll('button[aria-label], button[data-testid]')].find((b) =>
+        /^send/i.test(b.getAttribute('aria-label') || '') || /send/i.test(b.getAttribute('data-testid') || ''));
+      if (btn) return btn;
+    }
+    return null;
+  }
+
+  function onEnterKey(e) {
+    if (!e.isTrusted || e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.altKey) return;
+    const field = e.target instanceof Element && e.target.closest('textarea, [contenteditable="true"], [contenteditable=""]');
+    if (!field) return;
+    // A suggestion list is open (e.g. / commands or @ mentions): let Enter pick from it.
+    if (field.getAttribute('aria-expanded') === 'true' || field.getAttribute('aria-activedescendant')) return;
+    const send = e.ctrlKey || e.metaKey;
+    if (!send && e.shiftKey) return; // Shift+Enter: already a new line
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (send) {
+      log('Ctrl+Enter -> send');
+      if (!sendKey(field, false)) {
+        const btn = findSendButton(field);
+        if (btn && !btn.disabled) btn.click();
+      }
+    } else {
+      log('Enter -> new line');
+      if (!sendKey(field, true)) {
+        document.execCommand(field.tagName === 'TEXTAREA' ? 'insertText' : 'insertLineBreak', false, '\n');
+      }
+    }
+  }
+  if (CONFIG.ENTER_NEWLINE) window.addEventListener('keydown', onEnterKey, { capture: true });
 
   // The chime (announcement-sound.mp3) is embedded, so nothing is fetched from the network.
   // It is decoded once and played directly as a buffer – no oscillator/gain automation,

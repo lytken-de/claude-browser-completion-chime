@@ -49,6 +49,7 @@ Edit the `CONFIG` block at the top of the script:
 | *(Ctx)* | – | The context percentage is read from Claude Code's own **Context** indicator (e.g. in the session menu), because there's no API for it. It's remembered per chat, so it stays visible after the menu closes, but it only updates while Claude.ai shows the indicator. Hover the line to see when it was last read. Not shown in chats where it has never been seen. |
 | `CACHE_TTL_MIN` | `'auto'` | Prompt cache lifetime for the Warm/Cold badge, in minutes. `'auto'` = 60 in Claude Code (claude.ai/code), 5 elsewhere. The badge is an **estimate**: there's no API for the cache, so it shows *Warm* (with minutes left) while less than this time has passed since Claude last worked in the chat, and *Cold* after. Nothing is shown for a chat the script hasn't seen Claude work in. |
 | `USAGE_REFRESH_MS` | `120000` | How often the usage is fetched. It's also fetched right after each response and when you come back to the tab. |
+| `ENTER_NEWLINE` | `true` | **Enter** makes a new line (like Shift+Enter), **Ctrl+Enter** (Cmd+Enter on Mac) sends. Shift+Enter still makes a new line. When a suggestion list is open (e.g. `/` commands), Enter still picks from it. `false` = Claude.ai's normal keys. |
 | `DEBUG` | `false` | `true` = logs `[Claude-chime]` state changes to the browser console. |
 
 ## Testing
