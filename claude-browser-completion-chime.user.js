@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.16.0
-// @description  Plays an audio notification when Claude.ai finishes generating a response, shows a red dot on the tab while Claude is working, and shows your usage limits in the chat input.
+// @version      1.17.0
+// @description  Plays an audio notification when Claude.ai finishes generating a response, shows a moving icon on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
 // @homepageURL  https://github.com/lytken-de/claude-browser-completion-chime
@@ -17,14 +17,16 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.16.0';
+  const VERSION = '1.17.0';
 
   // ---------- Settings ----------
   const CONFIG = {
     SHOW_NOTIFICATION: true,    // browser notification (asks for permission on your first click on the page)
     ONLY_IN_BACKGROUND: false,  // true = only chime/notify when the tab is not focused
-    TAB_DOT: 'favicon',         // red dot on the tab while Claude works: 'favicon', 'title' (🔴 in the tab title) or 'off'
-    TAB_DOT_ANIMATION: 'pulse', // 'pulse' (the dot grows and fades smoothly), 'blink' (1 s on, 1 s off) or 'off' (steady)
+    TAB_DOT: 'dots',            // tab icon while Claude works: 'dots' (four blue dots in a wave instead of Claude's icon),
+                                // 'favicon' (red dot on Claude's icon), 'title' (🔴 in the tab title) or 'off'
+    TAB_DOT_ANIMATION: 'pulse', // 'pulse' (dots wave / the red dot grows and fades), 'blink' (red dot only: 1 s on,
+                                // 1 s off) or 'off' (no movement)
     MIN_DURATION_MS: 1500,      // the stop button must have been visible at least this long, otherwise no chime
     DONE_DELAY_MS: 2000,        // the stop button must stay gone this long before it counts as "done"
                                 // (if it comes back within this time, it's the same response – no chime)
@@ -244,9 +246,44 @@
     }
   }
 
+  const WAVE_MS = 1200;         // one wave across the four dots
+  const WAVE_FRAMES = 24;
+
+  // 'dots': four blue dots on a white tile; each dot hops up in turn, left to right.
+  function buildDotsIcon() {
+    const colors = ['rgb(122,154,185)', 'rgb(77,122,167)', 'rgb(54,106,158)', 'rgb(36,87,138)'];
+    const draw = (t) => { // t = 0…1 through the wave
+      const c = document.createElement('canvas');
+      c.width = c.height = 32;
+      const g = c.getContext('2d');
+      g.fillStyle = '#ffffff';  // white tile, so the dark blue also shows on a dark tab bar
+      g.beginPath();
+      if (g.roundRect) g.roundRect(0, 0, 32, 32, 7); else g.rect(0, 0, 32, 32);
+      g.fill();
+      colors.forEach((color, i) => {
+        const u = ((t - i * 0.14) % 1 + 1) % 1;
+        const hop = u < 0.45 ? Math.sin(Math.PI * u / 0.45) : 0;
+        g.beginPath();
+        g.arc(4.75 + i * 7.5, 19 - 7 * hop, 3.4, 0, 2 * Math.PI);
+        g.fillStyle = color;
+        g.fill();
+      });
+      return c.toDataURL('image/png');
+    };
+    const frames = [];
+    for (let k = 0; k < WAVE_FRAMES; k++) frames.push(draw(k / WAVE_FRAMES));
+    // Canvas blocked by an anti-fingerprinting tool: every frame comes out the same or empty
+    if (new Set(frames).size < 2) return Promise.resolve(null);
+    return Promise.resolve({ dots: true, frames, still: draw(0.7) });
+  }
+
   // Which icon to show right now. Based on the clock, so it stays smooth even if ticks are late.
   function currentDotIcon() {
     const mode = CONFIG.TAB_DOT_ANIMATION;
+    if (dotIcons.dots) {
+      if (mode === 'off') return dotIcons.still;
+      return dotIcons.frames[Math.floor((Date.now() % WAVE_MS) / WAVE_MS * WAVE_FRAMES)];
+    }
     const last = dotIcons.frames[PULSE_FRAMES - 1];
     if (mode === 'blink') return (Date.now() % 2000) < 1000 ? last : dotIcons.plain;
     if (mode !== 'pulse') return last;
@@ -342,11 +379,11 @@
       return;
     }
 
-    if (CONFIG.TAB_DOT === 'favicon' && dotIcons !== false) {
+    if ((CONFIG.TAB_DOT === 'favicon' || CONFIG.TAB_DOT === 'dots') && dotIcons !== false) {
       if (!dotIcons) {
         if (!dotIconLoading) {
           dotIconLoading = true;
-          buildDotIcon().catch(() => null).then((icons) => {
+          (CONFIG.TAB_DOT === 'dots' ? buildDotsIcon() : buildDotIcon()).catch(() => null).then((icons) => {
             dotIcons = icons || false;
             if (!icons) log('Could not draw on the tab icon – using 🔴 in the title instead');
             if (working) setTabDot(true);
@@ -354,8 +391,10 @@
         }
         return;
       }
-      if (!stopDotAnimation && (CONFIG.TAB_DOT_ANIMATION === 'pulse' || CONFIG.TAB_DOT_ANIMATION === 'blink')) {
-        const ms = CONFIG.TAB_DOT_ANIMATION === 'pulse' ? Math.round(PULSE_MS / (2 * PULSE_FRAMES - 2)) : 250;
+      const anim = CONFIG.TAB_DOT_ANIMATION;
+      if (!stopDotAnimation && (anim === 'pulse' || anim === 'blink')) {
+        const ms = dotIcons.dots ? Math.round(WAVE_MS / WAVE_FRAMES)
+          : anim === 'pulse' ? Math.round(PULSE_MS / (2 * PULSE_FRAMES - 2)) : 250;
         stopDotAnimation = startTicker(ms, () => { if (working) setTabDot(true); });
       }
       const dotIconUrl = currentDotIcon();
