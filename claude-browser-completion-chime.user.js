@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.15.0
+// @version      1.16.0
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -17,14 +17,14 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.15.0';
+  const VERSION = '1.16.0';
 
   // ---------- Settings ----------
   const CONFIG = {
     SHOW_NOTIFICATION: true,    // browser notification (asks for permission on your first click on the page)
     ONLY_IN_BACKGROUND: false,  // true = only chime/notify when the tab is not focused
     TAB_DOT: 'favicon',         // red dot on the tab while Claude works: 'favicon', 'title' (🔴 in the tab title) or 'off'
-    TAB_DOT_BLINK: true,        // the dot blinks slowly (1 s on, 1 s off), so it stands out from the icon
+    TAB_DOT_ANIMATION: 'pulse', // 'pulse' (the dot grows and fades smoothly), 'blink' (1 s on, 1 s off) or 'off' (steady)
     MIN_DURATION_MS: 1500,      // the stop button must have been visible at least this long, otherwise no chime
     DONE_DELAY_MS: 2000,        // the stop button must stay gone this long before it counts as "done"
                                 // (if it comes back within this time, it's the same response – no chime)
@@ -214,11 +214,46 @@
   // (icon can't be loaded, or canvas is blocked by an anti-fingerprinting tool),
   // it falls back to putting 🔴 in front of the tab title.
   const TITLE_DOT = '🔴 ';
-  let dotIcons = null;         // { dot, plain } data URLs of the icon with/without dot; false = couldn't make them
+  let dotIcons = null;         // { frames, plain } data URLs of the icon with/without dot; false = couldn't make them
   let dotIconLoading = false;
   let dotLink = null;
-  let blinkOn = true;          // true = dot visible right now
-  let blinkTimer = null;
+  let stopDotAnimation = null; // stops the running animation timer
+  const PULSE_MS = 1600;       // one pulse (grow + shrink)
+  const PULSE_FRAMES = 16;     // pre-drawn icons per pulse; frames[PULSE_FRAMES - 1] is the full dot
+
+  // Timers in a tab you're not looking at are slowed to once per second, which would turn the
+  // pulse into a blink. A timer in a worker isn't slowed, so use one if the page allows it.
+  function startTicker(ms, fn) {
+    try {
+      const url = URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), ' + ms + ')'], { type: 'text/javascript' }));
+      const w = new Worker(url);
+      URL.revokeObjectURL(url);
+      let fellBack = false;
+      let fallback = null;
+      w.onmessage = fn;
+      w.onerror = (e) => {  // blocked by the page's security policy: use a normal timer
+        e.preventDefault && e.preventDefault();
+        if (fellBack) return;
+        fellBack = true;
+        fallback = setInterval(fn, ms);
+      };
+      return () => { w.terminate(); if (fallback) clearInterval(fallback); };
+    } catch (e) {
+      const t = setInterval(fn, ms);
+      return () => clearInterval(t);
+    }
+  }
+
+  // Which icon to show right now. Based on the clock, so it stays smooth even if ticks are late.
+  function currentDotIcon() {
+    const mode = CONFIG.TAB_DOT_ANIMATION;
+    const last = dotIcons.frames[PULSE_FRAMES - 1];
+    if (mode === 'blink') return (Date.now() % 2000) < 1000 ? last : dotIcons.plain;
+    if (mode !== 'pulse') return last;
+    // Pulse frames rise and fall: 0 1 2 … N-1 … 2 1
+    const step = Math.floor((Date.now() % PULSE_MS) / PULSE_MS * (2 * PULSE_FRAMES - 2));
+    return dotIcons.frames[step < PULSE_FRAMES ? step : 2 * PULSE_FRAMES - 2 - step];
+  }
 
   // Claude.ai updates its own tab icons from script and also overwrites any other icon
   // link on the page. So while the dot is shown, Claude.ai's icons are switched off
@@ -251,21 +286,35 @@
       img.crossOrigin = 'anonymous';
       img.onload = () => {
         try {
-          const draw = (withDot) => {
+          // level: null = no dot, 0 = smallest/faintest … 1 = full dot
+          const draw = (level) => {
             const c = document.createElement('canvas');
             c.width = c.height = 32;
             const g = c.getContext('2d');
             g.drawImage(img, 0, 0, 32, 32);
-            if (withDot) {
-              g.beginPath();
-              g.arc(24, 24, 7.5, 0, 2 * Math.PI);
-              g.fillStyle = '#e5322d';
-              g.fill();
+            if (level !== null) {
+              const r = 6 + 2 * level;
+              const disc = (radius, color) => {
+                g.beginPath();
+                g.arc(22, 22, radius, 0, 2 * Math.PI);
+                g.fillStyle = color;
+                g.fill();
+              };
+              // Dark edge + white ring, so the dot stands out on Claude's orange icon
+              // and on both light and dark tab bars.
+              disc(r + 2.5, 'rgba(0, 0, 0, 0.45)');
+              disc(r + 1.75, '#ffffff');
+              disc(r, 'rgba(230, 0, 0, ' + (0.6 + 0.4 * level).toFixed(3) + ')');
             }
             return c.toDataURL('image/png');
           };
-          // The "plain" icon is Claude's icon redrawn as PNG, so blinking only toggles the dot.
-          resolve({ dot: draw(true), plain: draw(false) });
+          // The "plain" icon is Claude's icon redrawn as PNG, so the animation only changes the dot.
+          const frames = [];
+          for (let k = 0; k < PULSE_FRAMES; k++) {
+            const t = k / (PULSE_FRAMES - 1);
+            frames.push(draw((1 - Math.cos(Math.PI * t)) / 2)); // ease in and out
+          }
+          resolve({ frames, plain: draw(null) });
         } catch (e) { resolve(null); }
       };
       img.onerror = () => resolve(null);
@@ -282,8 +331,7 @@
     if (CONFIG.TAB_DOT === 'off') return;
 
     if (!on) {
-      if (blinkTimer) { clearInterval(blinkTimer); blinkTimer = null; }
-      blinkOn = true;
+      if (stopDotAnimation) { stopDotAnimation(); stopDotAnimation = null; }
       if (dotLink && dotLink.isConnected) {
         dotLink.remove();
         restoreOriginalIcons();
@@ -306,10 +354,11 @@
         }
         return;
       }
-      if (CONFIG.TAB_DOT_BLINK && !blinkTimer) {
-        blinkTimer = setInterval(() => { blinkOn = !blinkOn; setTabDot(true); }, 1000);
+      if (!stopDotAnimation && (CONFIG.TAB_DOT_ANIMATION === 'pulse' || CONFIG.TAB_DOT_ANIMATION === 'blink')) {
+        const ms = CONFIG.TAB_DOT_ANIMATION === 'pulse' ? Math.round(PULSE_MS / (2 * PULSE_FRAMES - 2)) : 250;
+        stopDotAnimation = startTicker(ms, () => { if (working) setTabDot(true); });
       }
-      const dotIconUrl = (CONFIG.TAB_DOT_BLINK && !blinkOn) ? dotIcons.plain : dotIcons.dot;
+      const dotIconUrl = currentDotIcon();
       if (!dotLink) {
         dotLink = document.createElement('link');
         dotLink.id = 'claude-chime-dot';
