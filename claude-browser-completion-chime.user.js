@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.17.0
+// @version      1.18.0
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a moving icon on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -17,15 +17,15 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.17.0';
+  const VERSION = '1.18.0';
 
   // ---------- Settings ----------
   const CONFIG = {
     SHOW_NOTIFICATION: true,    // browser notification (asks for permission on your first click on the page)
     ONLY_IN_BACKGROUND: false,  // true = only chime/notify when the tab is not focused
-    TAB_DOT: 'dots',            // tab icon while Claude works: 'dots' (four blue dots in a wave instead of Claude's icon),
+    TAB_DOT: 'spinner',         // tab icon while Claude works: 'spinner' (a spinning ring instead of Claude's icon),
                                 // 'favicon' (red dot on Claude's icon), 'title' (🔴 in the tab title) or 'off'
-    TAB_DOT_ANIMATION: 'pulse', // 'pulse' (dots wave / the red dot grows and fades), 'blink' (red dot only: 1 s on,
+    TAB_DOT_ANIMATION: 'pulse', // 'pulse' (spinner turns / the red dot grows and fades), 'blink' (red dot only: 1 s on,
                                 // 1 s off) or 'off' (no movement)
     MIN_DURATION_MS: 1500,      // the stop button must have been visible at least this long, otherwise no chime
     DONE_DELAY_MS: 2000,        // the stop button must stay gone this long before it counts as "done"
@@ -246,43 +246,42 @@
     }
   }
 
-  const WAVE_MS = 1200;         // one wave across the four dots
-  const WAVE_FRAMES = 24;
+  const SPIN_MS = 900;          // one full turn of the spinner
+  const SPIN_FRAMES = 24;
 
-  // 'dots': four blue dots on a white tile; each dot hops up in turn, left to right.
-  function buildDotsIcon() {
-    const colors = ['rgb(122,154,185)', 'rgb(77,122,167)', 'rgb(54,106,158)', 'rgb(36,87,138)'];
-    const draw = (t) => { // t = 0…1 through the wave
+  // 'spinner': an orange arc turning on a faint grey ring, on a transparent background.
+  // Orange and grey both show on light and dark tab bars.
+  function buildSpinnerIcon() {
+    const draw = (t) => { // t = 0…1 through one turn
       const c = document.createElement('canvas');
       c.width = c.height = 32;
       const g = c.getContext('2d');
-      g.fillStyle = '#ffffff';  // white tile, so the dark blue also shows on a dark tab bar
+      g.lineWidth = 5;
+      g.lineCap = 'round';
       g.beginPath();
-      if (g.roundRect) g.roundRect(0, 0, 32, 32, 7); else g.rect(0, 0, 32, 32);
-      g.fill();
-      colors.forEach((color, i) => {
-        const u = ((t - i * 0.14) % 1 + 1) % 1;
-        const hop = u < 0.45 ? Math.sin(Math.PI * u / 0.45) : 0;
-        g.beginPath();
-        g.arc(4.75 + i * 7.5, 19 - 7 * hop, 3.4, 0, 2 * Math.PI);
-        g.fillStyle = color;
-        g.fill();
-      });
+      g.arc(16, 16, 12, 0, 2 * Math.PI);
+      g.strokeStyle = 'rgba(128, 128, 128, 0.4)';
+      g.stroke();
+      const start = 2 * Math.PI * t - Math.PI / 2;
+      g.beginPath();
+      g.arc(16, 16, 12, start, start + Math.PI * 0.6);
+      g.strokeStyle = '#d97757';
+      g.stroke();
       return c.toDataURL('image/png');
     };
     const frames = [];
-    for (let k = 0; k < WAVE_FRAMES; k++) frames.push(draw(k / WAVE_FRAMES));
+    for (let k = 0; k < SPIN_FRAMES; k++) frames.push(draw(k / SPIN_FRAMES));
     // Canvas blocked by an anti-fingerprinting tool: every frame comes out the same or empty
     if (new Set(frames).size < 2) return Promise.resolve(null);
-    return Promise.resolve({ dots: true, frames, still: draw(0.7) });
+    return Promise.resolve({ spinner: true, frames });
   }
 
   // Which icon to show right now. Based on the clock, so it stays smooth even if ticks are late.
   function currentDotIcon() {
     const mode = CONFIG.TAB_DOT_ANIMATION;
-    if (dotIcons.dots) {
-      if (mode === 'off') return dotIcons.still;
-      return dotIcons.frames[Math.floor((Date.now() % WAVE_MS) / WAVE_MS * WAVE_FRAMES)];
+    if (dotIcons.spinner) {
+      if (mode === 'off') return dotIcons.frames[0];
+      return dotIcons.frames[Math.floor((Date.now() % SPIN_MS) / SPIN_MS * SPIN_FRAMES)];
     }
     const last = dotIcons.frames[PULSE_FRAMES - 1];
     if (mode === 'blink') return (Date.now() % 2000) < 1000 ? last : dotIcons.plain;
@@ -379,11 +378,11 @@
       return;
     }
 
-    if ((CONFIG.TAB_DOT === 'favicon' || CONFIG.TAB_DOT === 'dots') && dotIcons !== false) {
+    if ((CONFIG.TAB_DOT === 'favicon' || CONFIG.TAB_DOT === 'spinner') && dotIcons !== false) {
       if (!dotIcons) {
         if (!dotIconLoading) {
           dotIconLoading = true;
-          (CONFIG.TAB_DOT === 'dots' ? buildDotsIcon() : buildDotIcon()).catch(() => null).then((icons) => {
+          (CONFIG.TAB_DOT === 'spinner' ? buildSpinnerIcon() : buildDotIcon()).catch(() => null).then((icons) => {
             dotIcons = icons || false;
             if (!icons) log('Could not draw on the tab icon – using 🔴 in the title instead');
             if (working) setTabDot(true);
@@ -393,7 +392,7 @@
       }
       const anim = CONFIG.TAB_DOT_ANIMATION;
       if (!stopDotAnimation && (anim === 'pulse' || anim === 'blink')) {
-        const ms = dotIcons.dots ? Math.round(WAVE_MS / WAVE_FRAMES)
+        const ms = dotIcons.spinner ? Math.round(SPIN_MS / SPIN_FRAMES)
           : anim === 'pulse' ? Math.round(PULSE_MS / (2 * PULSE_FRAMES - 2)) : 250;
         stopDotAnimation = startTicker(ms, () => { if (working) setTabDot(true); });
       }
