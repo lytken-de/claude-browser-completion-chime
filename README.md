@@ -10,7 +10,7 @@ Claude can take a while on longer answers, and it's easy to switch to another ta
 
 While Claude is generating a response, Claude.ai shows a **stop button**. The script watches for that button:
 
-1. The stop button appears → Claude is working → the tab icon changes to a spinner, so you can see it's busy without looking at the tab.
+1. The stop button appears → Claude is working → a pulsing red dot is shown on the tab, so you can see it's busy without looking at the tab.
 2. The stop button disappears and stays gone for 2 seconds (`DONE_DELAY_MS`) → Claude is done → the chime plays (and optionally a browser notification).
 
 The short wait prevents false chimes when the stop button blinks out for a moment in the middle of a response. If it comes back within the wait, it's treated as the same response.
@@ -37,7 +37,7 @@ Edit the `CONFIG` block at the top of the script:
 | Setting | Default | What it does |
 |---|---|---|
 | `SHOW_NOTIFICATION` | `true` | Also shows a browser notification when the tab isn't focused. Clicking it brings you to the tab. You're asked for permission on your first click on the page. |
-| `TAB_DOT` | `'spinner'` | Tab icon while Claude works. `'spinner'` replaces Claude's icon with an orange spinning ring on a transparent background. `'favicon'` draws a red dot on Claude's own icon. Both fall back to 🔴 in the title if the icon can't be drawn. `'title'` puts 🔴 in front of the tab title, `'off'` disables it. |
+| `TAB_DOT` | `'favicon'` | Tab icon while Claude works. `'favicon'` draws a red dot on Claude's own icon. `'spinner'` replaces Claude's icon with an orange spinning ring on a transparent background. Both fall back to 🔴 in the title if the icon can't be drawn. `'title'` puts 🔴 in front of the tab title, `'off'` disables it. |
 | `TAB_DOT_ANIMATION` | `'pulse'` | How the tab icon moves. `'pulse'` = the spinner turns (`'spinner'`), or the red dot grows and fades smoothly once every 1.6 s (`'favicon'`; it has a white ring and a dark edge, so it stands out on Claude's orange icon). `'blink'` = the red dot is 1 s on, 1 s off. `'off'` = no movement. |
 | `ONLY_IN_BACKGROUND` | `false` | `true` = only chime when the tab isn't focused. |
 | `MIN_DURATION_MS` | `1500` | How long the stop button must have been visible before a chime is played. This does **not** delay the chime; it filters out quick replies. Use e.g. `10000` to only be notified about long waits. |
