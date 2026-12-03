@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.18.0
-// @description  Plays an audio notification when Claude.ai finishes generating a response, shows a moving icon on the tab while Claude is working, and shows your usage limits in the chat input.
+// @version      1.19.0
+// @description  Plays an audio notification when Claude.ai finishes generating a response, shows a pulsing red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
 // @homepageURL  https://github.com/lytken-de/claude-browser-completion-chime
@@ -17,14 +17,14 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.18.0';
+  const VERSION = '1.19.0';
 
   // ---------- Settings ----------
   const CONFIG = {
     SHOW_NOTIFICATION: true,    // browser notification (asks for permission on your first click on the page)
     ONLY_IN_BACKGROUND: false,  // true = only chime/notify when the tab is not focused
-    TAB_DOT: 'spinner',         // tab icon while Claude works: 'spinner' (a spinning ring instead of Claude's icon),
-                                // 'favicon' (red dot on Claude's icon), 'title' (🔴 in the tab title) or 'off'
+    TAB_DOT: 'favicon',         // tab icon while Claude works: 'favicon' (red dot on Claude's icon), 'spinner' (a spinning
+                                // ring instead of Claude's icon), 'title' (🔴 in the tab title) or 'off'
     TAB_DOT_ANIMATION: 'pulse', // 'pulse' (spinner turns / the red dot grows and fades), 'blink' (red dot only: 1 s on,
                                 // 1 s off) or 'off' (no movement)
     MIN_DURATION_MS: 1500,      // the stop button must have been visible at least this long, otherwise no chime
