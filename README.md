@@ -46,7 +46,7 @@ Edit the `CONFIG` block at the top of the script:
 | `KEEP_AWAKE` | `false` | Plays a very faint noise while Claude works, so Bluetooth headphones/speakers don't fall asleep and swallow the chime. Only needed if the chime goes missing on Bluetooth. |
 | `SILENCE_BEFORE_MS` | `0` | Extra silence before the chime. |
 | `SHOW_USAGE` | `true` | Shows a line at the top of the chat input box with your usage limits: the 5-hour limit and when it resets, the weekly limit, **Ctx** (how full the context window is, in Claude Code) and a **Warm/Cold** badge for the prompt cache. The percentages turn orange at 75 % and red at 90 %. Hover for details, click to refresh. If the line doesn't show, run `claudeChimeUsage()` in the console. |
-| *(Ctx)* | – | The context percentage is read from Claude Code's own **Context** indicator (e.g. in the session menu), because there's no API for it. It's remembered per chat, so it stays visible after the menu closes, but it only updates while Claude.ai shows the indicator. Hover the line to see when it was last read. Not shown in chats where it has never been seen. |
+| *(Ctx)* | – | The context percentage is read from Claude Code's own **Context** pop-up, because there's no API for it. It's remembered per chat, so it stays visible after the pop-up closes, but it only updates while the pop-up is open. Hover the line to see when it was last read. Not shown in chats where it has never been seen. |
 | `CACHE_TTL_MIN` | `'auto'` | Prompt cache lifetime for the Warm/Cold badge, in minutes. `'auto'` = 60 in Claude Code (claude.ai/code), 5 elsewhere. The badge is an **estimate**: there's no API for the cache, so it shows *Warm* (with minutes left) while less than this time has passed since Claude last worked in the chat, and *Cold* after. Nothing is shown for a chat the script hasn't seen Claude work in. |
 | `USAGE_REFRESH_MS` | `120000` | How often the usage is fetched. It's also fetched right after each response and when you come back to the tab. |
 | `ENTER_NEWLINE` | `true` | **Enter** makes a new line (like Shift+Enter), **Ctrl+Enter** (Cmd+Enter on Mac) sends. Shift+Enter still makes a new line. When a suggestion list is open (e.g. `/` commands), Enter still picks from it. `false` = Claude.ai's normal keys. |
@@ -81,6 +81,7 @@ Some privacy/anti-fingerprinting tools (e.g. AdGuard) block or neutralize parts 
 
 - The usage line uses the same internal endpoint as Claude.ai's usage page (`/api/organizations/{org}/usage`). It's undocumented and may change; the line then shows `Usage unavailable`.
 - Relies on Claude.ai's stop button (`data-testid="chat-input-stop"`). If Claude.ai changes its page structure, the script may need an update.
+- The context percentage relies on the Context pop-up's `data-rail-context-pct` attribute (with a text fallback for the older `Context 29%` row).
 - Unofficial; not affiliated with Anthropic.
 
 ## Credits

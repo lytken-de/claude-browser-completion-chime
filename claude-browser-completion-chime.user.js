@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.19.0
+// @version      1.19.1
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a pulsing red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -17,7 +17,7 @@
 
 (function () {
   'use strict';
-  const VERSION = '1.19.0';
+  const VERSION = '1.19.1';
 
   // ---------- Settings ----------
   const CONFIG = {
@@ -550,9 +550,10 @@
     return { warm: true, text: 'Warm ' + (m >= 1 ? m + 'm' : '<1m'), tip: `Last activity ${hhmm(new Date(last))} – the prompt cache (≈${ttlMin} min) is probably still warm for about ${m >= 1 ? m + ' more min' : 'less than a minute'}.` };
   }
 
-  // ----- Context window (read from Claude Code's own "Context  29%" indicator) -----
+  // ----- Context window (read from Claude Code's own Context indicator) -----
   // There's no API for it, so the value is read from the page whenever Claude.ai shows it
-  // (e.g. in the session menu) and remembered per chat, so it stays visible when the menu closes.
+  // (the Context pop-up, or an older "Context  29%" row) and remembered per chat, so it stays
+  // visible when the pop-up closes.
   const CTX_KEY = 'claude-chime-context';
   const CTX_ROW = /^Context\W*(\d{1,3})\s*%$/i;
   let lastCtxScan = 0;
@@ -565,10 +566,16 @@
     lastCtxScan = now;
     let found = null;
     try {
+      // The Context pop-up carries the percentage as an attribute: data-rail-context-pct="32".
+      const pctEl = document.querySelector('[data-rail-context-pct]');
+      const pct = pctEl ? parseFloat(pctEl.getAttribute('data-rail-context-pct')) : NaN;
+      if (Number.isFinite(pct)) found = Math.max(0, Math.min(100, Math.round(pct)));
+    } catch (e) { log('Context attribute read failed:', e); }
+    try {
       const hits = document.evaluate("//body//*[normalize-space(text())='Context']", document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
       for (let i = 0; i < hits.snapshotLength && found === null; i++) {
         let el = hits.snapshotItem(i);
-        if (el.closest('#claude-chime-usage,[contenteditable],textarea')) continue;
+        if (el.closest('#claude-chime-usage,[contenteditable],textarea,.prose')) continue; // skip chat messages
         // Walk up to the row that holds both the label and the number – it must contain nothing else,
         // so a chat message that merely mentions "Context 29%" doesn't count.
         for (let up = 0; up < 5 && el && el !== document.body; up++, el = el.parentElement) {
@@ -664,7 +671,7 @@
     const ctx = contextState();
     if (ctx) {
       parts.push(meter('Ctx', ctx.pct, ''));
-      tips.push('', `Context window: ${ctx.pct}% used (read from Claude's Context indicator at ${hhmm(new Date(ctx.at))} – it updates whenever that indicator is on screen)`);
+      tips.push('', `Context window: ${ctx.pct}% used (read from Claude's Context pop-up at ${hhmm(new Date(ctx.at))} – it updates whenever that pop-up is open)`);
     }
     const cache = cacheState();
     if (cache) {
