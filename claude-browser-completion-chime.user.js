@@ -19,20 +19,26 @@
   'use strict';
 
   // ----- Context feed: listens to the session events Claude Code's page fetches -----
-  // Installed at document-start so the page's first events request is seen too. Each reply from
-  // Claude carries a usage block; the context in use is its input + cache-read + cache-creation tokens.
-  const ctxFeed = { sessions: {}, windows: {} };
-  const SESSION_URL = /\/v1\/code\/sessions\/(session_[\w-]+)\/(?:events|stream)\b/;
+  // Installed at document-start so the page's first requests are seen too. Two sources:
+  // the session's own context_usage ({used_tokens, max_tokens} – what the Context pop-up shows), and,
+  // between those, the usage block of each reply from Claude (input + cache-read + cache-creation tokens).
+  const ctxFeed = { sessions: {}, windows: {}, meta: {} };
+  const SESSION_URL = /\/v1\/(?:code\/)?sessions\b/;
   function feedEvent(sid, ev, depth) {
     if (!ev || typeof ev !== 'object' || depth > 6) return;
     if (Array.isArray(ev)) { for (const x of ev) feedEvent(sid, x, depth + 1); return; }
+    if (typeof ev.id === 'string' && ev.id.startsWith('session_')) sid = ev.id; // a session object (also in lists)
+    const cu = ev.context_usage;
+    if (sid && cu && cu.max_tokens > 0 && cu.used_tokens >= 0) {
+      ctxFeed.meta[sid] = { used: cu.used_tokens, max: cu.max_tokens, at: Date.now() };
+    }
     if (ev.modelUsage && typeof ev.modelUsage === 'object') {
       for (const [m, u] of Object.entries(ev.modelUsage)) if (u && u.contextWindow > 0) ctxFeed.windows[m] = u.contextWindow;
     }
     const pl = ev.payload;
     const msg = pl && pl.message;
     // Subagent replies (parent_tool_use_id) have their own, smaller context – skip them.
-    if (ev.event_type === 'assistant' && msg && msg.usage && !pl.parent_tool_use_id) {
+    if (sid && ev.event_type === 'assistant' && msg && msg.usage && !pl.parent_tool_use_id) {
       const u = msg.usage;
       const tokens = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
       const created = String(ev.created_at || '');
@@ -43,7 +49,9 @@
       }
       return;
     }
-    for (const k of ['data', 'payload', 'event', 'events']) if (ev[k] && typeof ev[k] === 'object') feedEvent(sid, ev[k], depth + 1);
+    for (const k of ['data', 'payload', 'event', 'events', 'session', 'sessions', 'ccr', 'external_metadata', 'metadata']) {
+      if (ev[k] && typeof ev[k] === 'object') feedEvent(sid, ev[k], depth + 1);
+    }
   }
   function feedText(sid, text) {
     try { feedEvent(sid, JSON.parse(text), 0); return; } catch (e) { /* not plain JSON – try stream lines */ }
@@ -71,14 +79,14 @@
       const p = pageFetch.apply(this, arguments);
       try {
         const url = typeof input === 'string' ? input : (input && input.url) || String(input);
-        const m = url.match(SESSION_URL);
-        if (m) {
+        if (SESSION_URL.test(url)) {
+          const sid = (url.match(/session_[\w-]+/) || [])[0] || null; // none for lists of sessions
           p.then((r) => {
             if (!r.ok || !r.body) return;
             const copy = r.clone();
             const type = r.headers.get('content-type') || '';
-            if (type.includes('json')) copy.text().then((t) => feedText(m[1], t)).catch(() => {}); // page's own request failed – nothing to read
-            else feedStream(m[1], copy.body).catch(() => {}); // stream closed by the page – expected
+            if (type.includes('json')) copy.text().then((t) => feedText(sid, t)).catch(() => {}); // page's own request failed – nothing to read
+            else feedStream(sid, copy.body).catch(() => {}); // stream closed by the page – expected
           }, () => {}); // the page handles its own fetch errors
         }
       } catch (e) { /* never break the page's fetch */ }
@@ -682,13 +690,17 @@
     const c = readCtxTimes()[location.pathname];
     const popup = c ? { pct: c.p, at: c.t, src: 'popup' } : null;
     const sid = (location.pathname.match(/session_[\w-]+/) || [])[0];
+    const meta = sid && ctxFeed.meta[sid];
     const f = sid && ctxFeed.sessions[sid];
-    if (!f) return popup;
     const saved = Number(localStorage.getItem(CTX_LIMIT_KEY)) || 0;
-    const limit = saved || ctxFeed.windows[f.model] || 0;
-    if (!limit) return popup;
-    const fromFeed = { pct: Math.min(100, Math.round(f.tokens / limit * 100)), at: f.at, src: 'events', tokens: f.tokens, limit, limitFrom: saved ? 'popup' : 'model' };
-    return popup && popup.at > f.at ? popup : fromFeed;
+    const fromMeta = meta ? { pct: Math.min(100, Math.round(meta.used / meta.max * 100)), at: meta.at, src: 'session', tokens: meta.used, limit: meta.max, limitFrom: 'session' } : null;
+    let fromFeed = null;
+    if (f) {
+      const limit = (meta && meta.max) || saved || ctxFeed.windows[f.model] || 0;
+      if (limit) fromFeed = { pct: Math.min(100, Math.round(f.tokens / limit * 100)), at: f.at, src: 'events', tokens: f.tokens, limit, limitFrom: meta ? 'session' : saved ? 'popup' : 'model' };
+    }
+    const all = [popup, fromMeta, fromFeed].filter(Boolean);
+    return all.length ? all.reduce((a, b) => (b.at > a.at ? b : a)) : null;
   }
 
   // ----- Fetching -----
@@ -761,9 +773,10 @@
     if (ctx) {
       parts.push(meter('Ctx', ctx.pct, ''));
       const k = (n) => (n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : +(n / 1e3).toFixed(1) + 'K');
-      tips.push('', ctx.src === 'events'
-        ? `Context window: ${ctx.pct}% used – ${k(ctx.tokens)} of ${k(ctx.limit)} (${ctx.limitFrom === 'popup' ? 'the limit last shown in Claude\'s Context pop-up' : 'the model\'s full window; open the Context pop-up once to use your auto-compact limit'}), worked out from Claude's last reply at ${hhmm(new Date(ctx.at))}`
-        : `Context window: ${ctx.pct}% used (read from Claude's Context pop-up at ${hhmm(new Date(ctx.at))})`);
+      const limitText = { session: 'your limit from the session', popup: 'the limit last shown in Claude\'s Context pop-up', model: 'the model\'s full window – your own limit hasn\'t been seen yet' }[ctx.limitFrom];
+      tips.push('', ctx.src === 'popup'
+        ? `Context window: ${ctx.pct}% used (read from Claude's Context pop-up at ${hhmm(new Date(ctx.at))})`
+        : `Context window: ${ctx.pct}% used – ${k(ctx.tokens)} of ${k(ctx.limit)} (${limitText}), ${ctx.src === 'session' ? 'from the session data' : 'worked out from Claude\'s last reply'} at ${hhmm(new Date(ctx.at))}`);
     }
     const cache = cacheState();
     if (cache) {
