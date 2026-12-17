@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.20.0
+// @version      1.20.1
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a pulsing red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -95,7 +95,7 @@
   } catch (e) { console.log('[Claude-chime] context feed unavailable:', e); }
 
   function main() {
-  const VERSION = '1.20.0';
+  const VERSION = '1.20.1';
 
   // ---------- Settings ----------
   const CONFIG = {
@@ -115,8 +115,8 @@
     USAGE_REFRESH_MS: 120000,   // how often the usage is fetched (also right after each response)
     CACHE_TTL_MIN: 'auto',      // prompt cache lifetime for the Warm/Cold estimate, in minutes.
                                 // 'auto' = 60 in Claude Code (claude.ai/code), 5 elsewhere
-    ENTER_NEWLINE: true,        // Enter = new line (like Shift+Enter), Ctrl+Enter (Cmd+Enter on Mac) = send.
-                                // Shift+Enter still makes a new line. false = Claude.ai's normal keys
+    ENTER_NEWLINE: false,       // true = Enter makes a new line (like Shift+Enter), Ctrl+Enter (Cmd+Enter on Mac) sends.
+                                // false = Claude.ai's normal keys
     DEBUG: false,               // true = log state changes to the console
   };
 
@@ -771,9 +771,11 @@
     }
     const ctx = contextState();
     if (ctx) {
-      parts.push(meter('Ctx', ctx.pct, ''));
       const k = (n) => (n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : +(n / 1e3).toFixed(1) + 'K');
-      const limitText = { session: 'your limit from the session', popup: 'the limit last shown in Claude\'s Context pop-up', model: 'the model\'s full window – your own limit hasn\'t been seen yet' }[ctx.limitFrom];
+      // Without your own limit a percentage would be misleading (the model's full window is far larger), so show tokens.
+      if (ctx.limitFrom === 'model') parts.push(`<span class="cc-seg"><span class="cc-label">Ctx</span><span class="cc-val">${k(ctx.tokens)}</span></span>`);
+      else parts.push(meter('Ctx', ctx.pct, ''));
+      const limitText = { session: 'your limit from the session', popup: 'the limit last shown in Claude\'s Context pop-up', model: 'the model\'s full window – your own limit hasn\'t been seen yet, so only tokens are shown until the Context pop-up is opened once' }[ctx.limitFrom];
       tips.push('', ctx.src === 'popup'
         ? `Context window: ${ctx.pct}% used (read from Claude's Context pop-up at ${hhmm(new Date(ctx.at))})`
         : `Context window: ${ctx.pct}% used – ${k(ctx.tokens)} of ${k(ctx.limit)} (${limitText}), ${ctx.src === 'session' ? 'from the session data' : 'worked out from Claude\'s last reply'} at ${hhmm(new Date(ctx.at))}`);
