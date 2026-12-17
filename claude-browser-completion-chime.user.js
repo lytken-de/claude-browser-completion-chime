@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.19.1
+// @version      1.20.0
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a pulsing red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -10,14 +10,92 @@
 // @updateURL    https://raw.githubusercontent.com/lytken-de/claude-browser-completion-chime/main/claude-browser-completion-chime.user.js
 // @downloadURL  https://raw.githubusercontent.com/lytken-de/claude-browser-completion-chime/main/claude-browser-completion-chime.user.js
 // @match        https://claude.ai/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        none
 // @sandbox      raw
 // ==/UserScript==
 
 (function () {
   'use strict';
-  const VERSION = '1.19.1';
+
+  // ----- Context feed: listens to the session events Claude Code's page fetches -----
+  // Installed at document-start so the page's first requests are seen too. Two sources:
+  // the session's own context_usage ({used_tokens, max_tokens} – what the Context pop-up shows), and,
+  // between those, the usage block of each reply from Claude (input + cache-read + cache-creation tokens).
+  const ctxFeed = { sessions: {}, windows: {}, meta: {} };
+  const SESSION_URL = /\/v1\/(?:code\/)?sessions\b/;
+  function feedEvent(sid, ev, depth) {
+    if (!ev || typeof ev !== 'object' || depth > 6) return;
+    if (Array.isArray(ev)) { for (const x of ev) feedEvent(sid, x, depth + 1); return; }
+    if (typeof ev.id === 'string' && ev.id.startsWith('session_')) sid = ev.id; // a session object (also in lists)
+    const cu = ev.context_usage;
+    if (sid && cu && cu.max_tokens > 0 && cu.used_tokens >= 0) {
+      ctxFeed.meta[sid] = { used: cu.used_tokens, max: cu.max_tokens, at: Date.now() };
+    }
+    if (ev.modelUsage && typeof ev.modelUsage === 'object') {
+      for (const [m, u] of Object.entries(ev.modelUsage)) if (u && u.contextWindow > 0) ctxFeed.windows[m] = u.contextWindow;
+    }
+    const pl = ev.payload;
+    const msg = pl && pl.message;
+    // Subagent replies (parent_tool_use_id) have their own, smaller context – skip them.
+    if (sid && ev.event_type === 'assistant' && msg && msg.usage && !pl.parent_tool_use_id) {
+      const u = msg.usage;
+      const tokens = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+      const created = String(ev.created_at || '');
+      const cur = ctxFeed.sessions[sid];
+      // Requests come in any order (newest first and oldest first), so keep the newest reply.
+      if (tokens > 0 && (!cur || created >= cur.created)) {
+        ctxFeed.sessions[sid] = { tokens, model: msg.model || '', created, at: Date.now() };
+      }
+      return;
+    }
+    for (const k of ['data', 'payload', 'event', 'events', 'session', 'sessions', 'ccr', 'external_metadata', 'metadata']) {
+      if (ev[k] && typeof ev[k] === 'object') feedEvent(sid, ev[k], depth + 1);
+    }
+  }
+  function feedText(sid, text) {
+    try { feedEvent(sid, JSON.parse(text), 0); return; } catch (e) { /* not plain JSON – try stream lines */ }
+    for (const line of text.split('\n')) {
+      const t = line.replace(/^data:\s*/, '').trim();
+      if (t.startsWith('{') || t.startsWith('[')) { try { feedEvent(sid, JSON.parse(t), 0); } catch (e) { /* partial or non-JSON line */ } }
+    }
+  }
+  async function feedStream(sid, body) {
+    const reader = body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const cut = buf.lastIndexOf('\n');
+      if (cut >= 0) { feedText(sid, buf.slice(0, cut)); buf = buf.slice(cut + 1); }
+    }
+    if (buf.trim()) feedText(sid, buf);
+  }
+  try {
+    const pageFetch = window.fetch;
+    window.fetch = function (input, init) {
+      const p = pageFetch.apply(this, arguments);
+      try {
+        const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+        if (SESSION_URL.test(url)) {
+          const sid = (url.match(/session_[\w-]+/) || [])[0] || null; // none for lists of sessions
+          p.then((r) => {
+            if (!r.ok || !r.body) return;
+            const copy = r.clone();
+            const type = r.headers.get('content-type') || '';
+            if (type.includes('json')) copy.text().then((t) => feedText(sid, t)).catch(() => {}); // page's own request failed – nothing to read
+            else feedStream(sid, copy.body).catch(() => {}); // stream closed by the page – expected
+          }, () => {}); // the page handles its own fetch errors
+        }
+      } catch (e) { /* never break the page's fetch */ }
+      return p;
+    };
+  } catch (e) { console.log('[Claude-chime] context feed unavailable:', e); }
+
+  function main() {
+  const VERSION = '1.20.0';
 
   // ---------- Settings ----------
   const CONFIG = {
@@ -555,6 +633,7 @@
   // (the Context pop-up, or an older "Context  29%" row) and remembered per chat, so it stays
   // visible when the pop-up closes.
   const CTX_KEY = 'claude-chime-context';
+  const CTX_LIMIT_KEY = 'claude-chime-context-limit';
   const CTX_ROW = /^Context\W*(\d{1,3})\s*%$/i;
   let lastCtxScan = 0;
   function readCtxTimes() {
@@ -586,6 +665,15 @@
         }
       }
     } catch (e) { log('Context scan failed:', e); return; }
+    try {
+      // "127.2K / 400K": the pop-up measures against this limit (the auto-compact setting), so remember it.
+      const sum = document.querySelector('[data-rail-context-summary]');
+      const lm = sum && sum.textContent.match(/\/\s*([\d.]+)\s*([KM]?)/i);
+      if (lm) {
+        const limit = Math.round(parseFloat(lm[1]) * ({ k: 1e3, m: 1e6 }[lm[2].toLowerCase()] || 1));
+        if (limit > 0 && String(limit) !== localStorage.getItem(CTX_LIMIT_KEY)) localStorage.setItem(CTX_LIMIT_KEY, String(limit));
+      }
+    } catch (e) { log('Context limit read failed:', e); }
     if (found === null) return;
     try {
       const all = readCtxTimes();
@@ -597,9 +685,22 @@
       log('Context', found + '%');
     } catch (e) {}
   }
+  // The newest of: the pop-up's own value, or one worked out from the session events.
   function contextState() {
     const c = readCtxTimes()[location.pathname];
-    return c ? { pct: c.p, at: c.t } : null;
+    const popup = c ? { pct: c.p, at: c.t, src: 'popup' } : null;
+    const sid = (location.pathname.match(/session_[\w-]+/) || [])[0];
+    const meta = sid && ctxFeed.meta[sid];
+    const f = sid && ctxFeed.sessions[sid];
+    const saved = Number(localStorage.getItem(CTX_LIMIT_KEY)) || 0;
+    const fromMeta = meta ? { pct: Math.min(100, Math.round(meta.used / meta.max * 100)), at: meta.at, src: 'session', tokens: meta.used, limit: meta.max, limitFrom: 'session' } : null;
+    let fromFeed = null;
+    if (f) {
+      const limit = (meta && meta.max) || saved || ctxFeed.windows[f.model] || 0;
+      if (limit) fromFeed = { pct: Math.min(100, Math.round(f.tokens / limit * 100)), at: f.at, src: 'events', tokens: f.tokens, limit, limitFrom: meta ? 'session' : saved ? 'popup' : 'model' };
+    }
+    const all = [popup, fromMeta, fromFeed].filter(Boolean);
+    return all.length ? all.reduce((a, b) => (b.at > a.at ? b : a)) : null;
   }
 
   // ----- Fetching -----
@@ -671,7 +772,11 @@
     const ctx = contextState();
     if (ctx) {
       parts.push(meter('Ctx', ctx.pct, ''));
-      tips.push('', `Context window: ${ctx.pct}% used (read from Claude's Context pop-up at ${hhmm(new Date(ctx.at))} – it updates whenever that pop-up is open)`);
+      const k = (n) => (n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : +(n / 1e3).toFixed(1) + 'K');
+      const limitText = { session: 'your limit from the session', popup: 'the limit last shown in Claude\'s Context pop-up', model: 'the model\'s full window – your own limit hasn\'t been seen yet' }[ctx.limitFrom];
+      tips.push('', ctx.src === 'popup'
+        ? `Context window: ${ctx.pct}% used (read from Claude's Context pop-up at ${hhmm(new Date(ctx.at))})`
+        : `Context window: ${ctx.pct}% used – ${k(ctx.tokens)} of ${k(ctx.limit)} (${limitText}), ${ctx.src === 'session' ? 'from the session data' : 'worked out from Claude\'s last reply'} at ${hhmm(new Date(ctx.at))}`);
     }
     const cache = cacheState();
     if (cache) {
@@ -877,4 +982,8 @@
   window.claudeChimeTest = () => { playChime(); return 'Played test chime'; };
 
   console.log('[Claude-chime] v' + VERSION + ' loaded – test with claudeChimeTest()');
+  }
+  // The rest needs the page's body; the context feed above is already listening.
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', main, { once: true });
+  else main();
 })();
