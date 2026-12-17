@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude Browser Completion Chime
 // @namespace    https://github.com/lytken-de/claude-browser-completion-chime
-// @version      1.20.0
+// @version      1.20.1
 // @description  Plays an audio notification when Claude.ai finishes generating a response, shows a pulsing red dot on the tab while Claude is working, and shows your usage limits in the chat input.
 // @author       lytken-de
 // @license      MIT
@@ -24,13 +24,29 @@
   // between those, the usage block of each reply from Claude (input + cache-read + cache-creation tokens).
   const ctxFeed = { sessions: {}, windows: {}, meta: {} };
   const SESSION_URL = /\/v1\/(?:code\/)?sessions\b/;
-  function feedEvent(sid, ev, depth) {
-    if (!ev || typeof ev !== 'object' || depth > 6) return;
-    if (Array.isArray(ev)) { for (const x of ev) feedEvent(sid, x, depth + 1); return; }
+  // When an item was made, from the nearest created_at around it: requests arrive in any order, so
+  // this orders the session's own items; `at` (arrival) compares them with the pop-up's reading.
+  function when(ev, outer) {
+    const t = typeof ev.created_at === 'string' ? Date.parse(ev.created_at) : NaN;
+    return Number.isFinite(t) ? t : outer;
+  }
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+  function feedEvent(sid, ev, depth, created) {
+    if (!ev || typeof ev !== 'object' || depth > 8) return;
+    if (Array.isArray(ev)) { for (const x of ev) feedEvent(sid, x, depth + 1, created); return; }
     if (typeof ev.id === 'string' && ev.id.startsWith('session_')) sid = ev.id; // a session object (also in lists)
-    const cu = ev.context_usage;
-    if (sid && cu && cu.max_tokens > 0 && cu.used_tokens >= 0) {
-      ctxFeed.meta[sid] = { used: cu.used_tokens, max: cu.max_tokens, at: Date.now() };
+    created = when(ev, created);
+    // Two shapes: {used_tokens, max_tokens} on the session, {total_tokens, percentage, …} in the events.
+    const cu = ev.context_usage || ev.contextUsage;
+    if (sid && cu && typeof cu === 'object') {
+      const used = num(cu.used_tokens) ?? num(cu.total_tokens) ?? num(cu.totalTokens);
+      const pct = num(cu.percentage);
+      let max = num(cu.max_tokens) ?? num(cu.maxTokens);
+      if (!(max > 0) && pct > 0 && used > 0) max = Math.round(used / pct * 100 / 1000) * 1000; // the limit pct is measured against
+      const cur = ctxFeed.meta[sid];
+      if (used >= 0 && max > 0 && (!cur || created >= cur.created)) {
+        ctxFeed.meta[sid] = { used, max, pct: pct > 0 ? Math.round(pct) : Math.round(used / max * 100), created, at: Date.now() };
+      }
     }
     if (ev.modelUsage && typeof ev.modelUsage === 'object') {
       for (const [m, u] of Object.entries(ev.modelUsage)) if (u && u.contextWindow > 0) ctxFeed.windows[m] = u.contextWindow;
@@ -41,23 +57,21 @@
     if (sid && ev.event_type === 'assistant' && msg && msg.usage && !pl.parent_tool_use_id) {
       const u = msg.usage;
       const tokens = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
-      const created = String(ev.created_at || '');
       const cur = ctxFeed.sessions[sid];
-      // Requests come in any order (newest first and oldest first), so keep the newest reply.
-      if (tokens > 0 && (!cur || created >= cur.created)) {
-        ctxFeed.sessions[sid] = { tokens, model: msg.model || '', created, at: Date.now() };
-      }
+      if (tokens > 0 && (!cur || created >= cur.created)) ctxFeed.sessions[sid] = { tokens, model: msg.model || '', created, at: Date.now() };
       return;
     }
-    for (const k of ['data', 'payload', 'event', 'events', 'session', 'sessions', 'ccr', 'external_metadata', 'metadata']) {
-      if (ev[k] && typeof ev[k] === 'object') feedEvent(sid, ev[k], depth + 1);
+    for (const k of Object.keys(ev)) {
+      // Message text and tool output can't hold the numbers; skip them so a reply can't be misread.
+      if (k === 'content' || k === 'text' || k === 'context_usage' || k === 'contextUsage') continue;
+      if (ev[k] && typeof ev[k] === 'object') feedEvent(sid, ev[k], depth + 1, created);
     }
   }
   function feedText(sid, text) {
-    try { feedEvent(sid, JSON.parse(text), 0); return; } catch (e) { /* not plain JSON – try stream lines */ }
+    try { feedEvent(sid, JSON.parse(text), 0, Date.now()); return; } catch (e) { /* not plain JSON – try stream lines */ }
     for (const line of text.split('\n')) {
       const t = line.replace(/^data:\s*/, '').trim();
-      if (t.startsWith('{') || t.startsWith('[')) { try { feedEvent(sid, JSON.parse(t), 0); } catch (e) { /* partial or non-JSON line */ } }
+      if (t.startsWith('{') || t.startsWith('[')) { try { feedEvent(sid, JSON.parse(t), 0, Date.now()); } catch (e) { /* partial or non-JSON line */ } }
     }
   }
   async function feedStream(sid, body) {
@@ -95,7 +109,7 @@
   } catch (e) { console.log('[Claude-chime] context feed unavailable:', e); }
 
   function main() {
-  const VERSION = '1.20.0';
+  const VERSION = '1.20.1';
 
   // ---------- Settings ----------
   const CONFIG = {
@@ -115,8 +129,8 @@
     USAGE_REFRESH_MS: 120000,   // how often the usage is fetched (also right after each response)
     CACHE_TTL_MIN: 'auto',      // prompt cache lifetime for the Warm/Cold estimate, in minutes.
                                 // 'auto' = 60 in Claude Code (claude.ai/code), 5 elsewhere
-    ENTER_NEWLINE: true,        // Enter = new line (like Shift+Enter), Ctrl+Enter (Cmd+Enter on Mac) = send.
-                                // Shift+Enter still makes a new line. false = Claude.ai's normal keys
+    ENTER_NEWLINE: false,       // true = Enter makes a new line (like Shift+Enter), Ctrl+Enter (Cmd+Enter on Mac) sends.
+                                // false = Claude.ai's normal keys
     DEBUG: false,               // true = log state changes to the console
   };
 
@@ -693,14 +707,16 @@
     const meta = sid && ctxFeed.meta[sid];
     const f = sid && ctxFeed.sessions[sid];
     const saved = Number(localStorage.getItem(CTX_LIMIT_KEY)) || 0;
-    const fromMeta = meta ? { pct: Math.min(100, Math.round(meta.used / meta.max * 100)), at: meta.at, src: 'session', tokens: meta.used, limit: meta.max, limitFrom: 'session' } : null;
+    const fromMeta = meta ? { pct: Math.min(100, meta.pct), at: meta.at, created: meta.created, src: 'session', tokens: meta.used, limit: meta.max, limitFrom: 'session' } : null;
     let fromFeed = null;
     if (f) {
       const limit = (meta && meta.max) || saved || ctxFeed.windows[f.model] || 0;
-      if (limit) fromFeed = { pct: Math.min(100, Math.round(f.tokens / limit * 100)), at: f.at, src: 'events', tokens: f.tokens, limit, limitFrom: meta ? 'session' : saved ? 'popup' : 'model' };
+      if (limit) fromFeed = { pct: Math.min(100, Math.round(f.tokens / limit * 100)), at: f.at, created: f.created, src: 'events', tokens: f.tokens, limit, limitFrom: meta ? 'session' : saved ? 'popup' : 'model' };
     }
-    const all = [popup, fromMeta, fromFeed].filter(Boolean);
-    return all.length ? all.reduce((a, b) => (b.at > a.at ? b : a)) : null;
+    // Session items by when they were made, then the newer of that and the pop-up by when they were seen.
+    const fromSession = fromMeta && fromFeed ? (fromFeed.created > fromMeta.created ? fromFeed : fromMeta) : fromMeta || fromFeed;
+    if (!fromSession || !popup) return fromSession || popup;
+    return popup.at > fromSession.at ? popup : fromSession;
   }
 
   // ----- Fetching -----
@@ -771,9 +787,11 @@
     }
     const ctx = contextState();
     if (ctx) {
-      parts.push(meter('Ctx', ctx.pct, ''));
       const k = (n) => (n >= 1e6 ? +(n / 1e6).toFixed(1) + 'M' : +(n / 1e3).toFixed(1) + 'K');
-      const limitText = { session: 'your limit from the session', popup: 'the limit last shown in Claude\'s Context pop-up', model: 'the model\'s full window – your own limit hasn\'t been seen yet' }[ctx.limitFrom];
+      // Without your own limit a percentage would be misleading (the model's full window is far larger), so show tokens.
+      if (ctx.limitFrom === 'model') parts.push(`<span class="cc-seg"><span class="cc-label">Ctx</span><span class="cc-val">${k(ctx.tokens)}</span></span>`);
+      else parts.push(meter('Ctx', ctx.pct, ''));
+      const limitText = { session: 'your limit from the session', popup: 'the limit last shown in Claude\'s Context pop-up', model: 'the model\'s full window – your own limit hasn\'t been seen yet, so only tokens are shown until the Context pop-up is opened once' }[ctx.limitFrom];
       tips.push('', ctx.src === 'popup'
         ? `Context window: ${ctx.pct}% used (read from Claude's Context pop-up at ${hhmm(new Date(ctx.at))})`
         : `Context window: ${ctx.pct}% used – ${k(ctx.tokens)} of ${k(ctx.limit)} (${limitText}), ${ctx.src === 'session' ? 'from the session data' : 'worked out from Claude\'s last reply'} at ${hhmm(new Date(ctx.at))}`);
